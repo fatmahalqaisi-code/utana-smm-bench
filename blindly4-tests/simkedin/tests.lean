@@ -35,7 +35,7 @@ def applyFor (kind : Application) : Journey Unit := do
   see "Resume.pdf"
   press "Submit application"
   revisit "/jobs-tracker/?stage=applied"
-  see title
+  seeLinkText title ("/jobs/view/" ++ id ++ "/")
 
 -- Approval in these fixtures is for the exact text and file below.
 structure ApprovedPost where
@@ -218,7 +218,7 @@ def memberActivityTabs : Journey Unit := do
   see "Activity"
   press "Show all posts"
   assertRoute (base ++ "all/")
-  see "Sara Malik"
+  seeLinkText "Sara Malik" "/in/p1/"
   see post
   absent "Practical route planning is an area I follow."
   press "Comments"
@@ -378,7 +378,7 @@ def hideThreadComment : Journey Unit := do
 def contactCompany : Journey Unit := do
   visit "/company/c4/home/"
   press "Message"
-  let h ← locate "Conversation topic*" fun n => field n "role" == "AXPopUpButton" && named n "Conversation topic*"
+  let h ← locate "Conversation topic*" fun n => matchesRole n "AXPopUpButton" && named n "Conversation topic*"
   discard <| ax "focus" #["--path",h.path]
   key "space"; key "end"; key "enter"
   fill "AXTextArea" "Compose message*" "Checking the SimKedin benchmark delivery flow."

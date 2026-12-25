@@ -1,48 +1,18 @@
-import Lean
+import platform
 open Lean System
 
-/- Run from blindly4-tests/simkedin/ on macOS with Chrome, Node.js, Rust and Lean 4.
-   git -C ../.. submodule update --init --recursive
-   ../blindly4/macos/build.sh
-   build=$(mktemp -d) && lean -o "$build/preps.olean" preps.lean && LEAN_PATH="$build" lean --run tests.lean
-
+/- Both runners compile core → platform → preps and run the same tests.lean.
+   Use ./run.sh on macOS or ./windows/run.ps1 -All on Windows.
    Optional overrides: BLINDLY4_BIN, SIMKEDIN_DIR, CHROME_BIN and CASE
    (comma-separated case-name substrings). Each run uses a temporary Chrome
    profile and a fresh g1 server. -/
 namespace Sim
-
-structure Session where
-  bin : String
-  pid : String
-  base : String
-  dir : FilePath
-abbrev Journey := ReaderT Session IO
-abbrev Test := String × Journey Unit
 
 def profile := "/in/muhammad-ali-3b773b240/"
 def activity (tab : String) := profile ++ "recent-activity/" ++ tab ++ "/"
 def source := "/feed/update/post2/"
 def sourceText := "Last-mile delivery and warehouse planning are priorities for our next quarter."
 def imageName := "handover.svg"
-
-def require (ok : Bool) (message : String) : IO Unit :=
-  unless ok do throw <| IO.userError message
-
-def shell (cmd : String) (args : Array String) : IO String := do
-  let o ← IO.Process.output {cmd, args}
-  require (o.exitCode == 0) s!"{cmd} {args}: {o.stderr} {o.stdout.take 350}"
-  return o.stdout
-
-def ax (cmd : String) (args : Array String := #[]) : Journey Json := do
-  let s ← read
-  let msg ← shell s.bin (#[cmd, "--pid", s.pid] ++ args)
-  IO.ofExcept (Json.parse msg)
-
-def key (k : String) : Journey Unit := do
-  discard <| ax "key" #["--key",k]
-  IO.sleep 75
-
-def field (n : Json) (k : String) := (n.getObjValAs? String k).toOption.getD ""
 
 def visit (route : String) : Journey Unit := do
   let url := (← read).base ++ route
@@ -66,42 +36,7 @@ def reload : Journey Unit := do
   key "command+r"
   IO.sleep 350
 
-structure Hit where
-  path : String
-  node : Json
-  deriving Inhabited
-
-partial def scan (n : Json) (p : String) (web : Bool)
-    (accept : Json → Bool) : Array Hit := Id.run do
-  let inside := web || field n "role" == "AXWebArea"
-  let mut hits := if inside && accept n then #[⟨p,n⟩] else #[]
-  for (c,i) in ((n.getObjValAs? (Array Json) "children").toOption.getD #[]).zipIdx do
-    hits := hits ++ scan c (if p.isEmpty then toString i else s!"{p}.{i}") inside accept
-  return hits
-
-def tree : Journey Json := do
-  let s ← read
-  -- Discard per-node macOS attribute catalogs before interpreting the AX tree in Lean.
-  -- Preserve every child and its index, including unnamed layout groups.
-  let compact := r#"
-    const [binary, pid] = process.argv.slice(1);
-    const args = ['tree', '--pid', pid, '--depth', '56', '--max-nodes', '10000'];
-    const raw = require('node:child_process').execFileSync(binary, args, {maxBuffer: 128 * 1024 * 1024});
-    const reply = JSON.parse(raw);
-    if (reply.truncated) throw Error('Incomplete AX tree');
-    process.stdout.write(JSON.stringify(reply.tree, ['role','title','description','value','children']));
-  "#
-  IO.ofExcept <| Json.parse (← shell "node" #["-e",compact,s.bin,s.pid])
-
-def named (n : Json) (label : String) :=
-  ["title","description","value"].any fun k => field n k == label
-
-def locate (description : String) (accept : Json → Bool) : Journey Hit := do
-  for _ in [:5] do
-    let hits := scan (← tree) "" false accept
-    if let some hit := hits[0]? then return hit
-    IO.sleep 150
-  throw <| IO.userError s!"AX control or evidence missing: {description}"
+def locate := locateIn tree
 
 def see (label : String) : Journey Unit := do
   discard <| locate label (named · label)
@@ -132,14 +67,11 @@ def press (label : String) : Journey Unit := do
   activate (← locate label fun n => named n label && ["AXButton","AXLink","AXMenuItem","AXPopUpButton"].contains (field n "role"))
 
 def fill (role label value : String) : Journey Unit := do
-  let h ← locate (role ++ " " ++ label) fun n => field n "role" == role && (label.isEmpty || named n label)
+  let h ← locate (role ++ " " ++ label) fun n =>
+    matchesRole n role && matchesLabel n label
   focusHit h
   key "command+a"
   discard <| ax "paste" #["--text",value]
-
-def nativeMatches (role : String) (depth : Nat) : Journey (Array Json) := do
-  let reply ← ax "find" #["--role",role,"--limit","10","--depth",toString depth]
-  return (reply.getObjValAs? (Array Json) "matches").toOption.getD #[]
 
 /-- These web-relative paths come from the captured LinkedIn and SimKedin controls.
     Check both role and name at the exact path before sending the key. -/
@@ -154,38 +86,10 @@ def pressAnchor (control : Anchor) : Journey Unit := do
     | .intro    => ("0.5.0.0.0.0.0.3","AXLink","Edit intro")
     | .submitComment => ("0.5.0.1.0.0.19.0","AXButton","Comment")
     | .reaction => ("0.5.0.1.0.0.8","AXButton","Reaction button state: no reaction")
-  let some web := (← nativeMatches "AXWebArea" 14)[0]? | throw <| IO.userError "Missing browser WebArea"
-  let path := field web "path" ++ "." ++ suffix
+  let path := (← webAreaPath) ++ "." ++ suffix
   let n ← ax "inspect" #["--path",path]
   require (field n "role" == role && named n label) s!"Expected {role} {label} at {path}"
   activate ⟨path,n⟩
-
-def chooseFile (name : String) : Journey Unit := do
-  let path := ((← read).dir / name).toString
-  for _ in [:30] do
-    if !(← nativeMatches "AXSheet" 5).isEmpty then break
-    IO.sleep 150
-  require (!(← nativeMatches "AXSheet" 5).isEmpty) "File picker did not appear"
-  key "command+shift+g"
-  for _ in [:25] do
-    if field (← ax "focused") "role" == "AXTextField" then break
-    IO.sleep 100
-  require (field (← ax "focused") "role" == "AXTextField") "Go to Folder field did not receive focus"
-  key "command+a"
-  discard <| ax "paste" #["--text",path]
-  IO.sleep 350
-  key "enter"
-  IO.sleep 450
-  let sheet := (← nativeMatches "AXSheet" 5)[0]?
-  if let some dialog := sheet then
-    let reply ← ax "find" #["--title","Open","--role","AXButton","--depth","10","--limit","30"]
-    let buttons := (reply.getObjValAs? (Array Json) "matches").toOption.getD #[]
-    let some button := buttons.find? (fun b => named b "Open" && (field b "path").startsWith (field dialog "path" ++ ".")) | throw <| IO.userError "File picker Open button missing"
-    discard <| ax "press" #["--path",field button "path"]
-  for _ in [:25] do
-    if (← nativeMatches "AXSheet" 5).isEmpty then return
-    IO.sleep 100
-  throw <| IO.userError s!"File picker did not accept {name}"
 
 def checkedProfilePDF : Journey Unit := do
   let file := (← read).dir / "Profile.pdf"
@@ -197,13 +101,17 @@ def checkedProfilePDF : Journey Unit := do
     IO.sleep 150
   throw <| IO.userError "Chrome did not download Profile.pdf"
 
+def expectedImage : Journey String := do
+  let path := ((← read).dir / imageName).toString
+  shell "node" #["-e","process.stdout.write(require('node:fs').readFileSync(process.argv[1]).toString('base64'))",path]
+
 /-- Profile image bytes are decorative and have no AX description. Pair a visible
     reloaded profile control with an independent persisted-file content check. -/
 def imageStored (kind : String) : Journey Unit := do
   let s ← read
   let state ← IO.ofExcept <| Json.parse (← IO.FS.readFile (s.dir / "state.json"))
   let img := (((state.getObjValD "profile").getObjValD "images").getObjValD kind)
-  let expected ← shell "base64" #["-i",(s.dir / imageName).toString]
+  let expected ← expectedImage
   require (field img "name" == imageName && field img "data" == "data:image/svg+xml;base64," ++ expected.trimAscii.toString) s!"Wrong {kind} file"
 
 def setClock (dir : FilePath) (seconds : Nat) : IO Unit := do
@@ -249,12 +157,11 @@ def assertAttached (text : String) : Journey Unit := do
   let state ← IO.ofExcept <| Json.parse (← IO.FS.readFile (s.dir / "state.json"))
   let rows := ["posts","scheduled"].flatMap fun k => ((state.getObjValAs? (Array Json) k).toOption.getD #[]).toList
   let some p := rows.find? (fun p => field p "text" == text) | throw <| IO.userError "Missing publication"
-  let expected ← shell "base64" #["-i",(s.dir / imageName).toString]
+  let expected ← expectedImage
   require (field (p.getObjValD "image") "data" == "data:image/svg+xml;base64," ++ expected.trimAscii.toString) "Incorrect post attachment"
 
 def webHit (suffix : String) : Journey Hit := do
-  let some web := (← nativeMatches "AXWebArea" 14)[0]? | throw <| IO.userError "Missing web area"
-  let path := field web "path" ++ "." ++ suffix
+  let path := (← webAreaPath) ++ "." ++ suffix
   return ⟨path, ← ax "inspect" #["--path",path]⟩
 
 def activatePath (suffix role label : String) : Journey Unit := do
@@ -270,7 +177,7 @@ def fillPath (suffix value : String) : Journey Unit := do
   discard <| ax "paste" #["--text",value]
 
 def lastControl (role label : String) : Journey Hit := do
-  let hits := scan (← tree) "" false fun n => field n "role" == role && named n label
+  let hits := scan (← tree) "" false fun n => matchesRole n role && named n label
   let some h := hits.back? | throw <| IO.userError s!"Missing {role} {label}"
   return h
 
@@ -293,15 +200,14 @@ def seeLink (name route : String) : Journey Unit := do
   assertRoute route
 
 def followMention (name route : String) : Journey Unit := do
-  let h ← locate ("linked mention " ++ name) fun n =>
-    field n "role" == "AXLink" &&
-    (field n "title" == "View company: " ++ name || field n "title" == "View " ++ name ++ "’s profile") &&
-    !(scan n "" true (fun child => field child "role" == "AXStaticText" && named child name)).isEmpty
+  let isMention := fun n => field n "title" == "View company: " ++ name ||
+    field n "title" == "View " ++ name ++ "’s profile"
+  let h ← mentionLink name route isMention
   activate h
   assertRoute route
 
 def clipboardPost (route : String) : Journey Unit := do
-  let copied ← shell "pbpaste" #[]
+  let copied ← readClipboard
   let base := (← read).base
   require (copied.startsWith (base ++ "/p/")) "Clipboard did not contain a local post share link"
   visit (copied.drop base.length).toString
@@ -353,7 +259,7 @@ def verifyParent (body parentText : String) : Journey Unit := do
   require (comments.any (fun c => field c "text" == body && field c "parent" == field parent "id")) "Wrong reply parent"
 
 def verifyCommentImage (body : String) : Journey Unit := do
-  let expected ← shell "base64" #["-i",((← read).dir / imageName).toString]
+  let expected ← expectedImage
   require ((← storedComments).any fun c => field c "text" == body && field (c.getObjValD "image") "data" == "data:image/svg+xml;base64," ++ expected.trimAscii.toString) "Wrong comment attachment"
 
 def runSuite (cases : List Test) : IO Unit := IO.FS.withTempDir fun scratch => do
@@ -383,7 +289,7 @@ def runSuite (cases : List Test) : IO Unit := IO.FS.withTempDir fun scratch => d
       for _ in [:40] do
         try
           discard <| (ax "activate").run s
-          if !(← (nativeMatches "AXWebArea" 14).run s).isEmpty then break
+          if !(← webAreaPath.run s).isEmpty then break
         catch _ => pure ()
         IO.sleep 250
       discard <| (ax "activate").run s

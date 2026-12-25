@@ -17,11 +17,15 @@ export LEAN_PATH="$build${LEAN_PATH:+:$LEAN_PATH}"
 export CASE="${CASE:-24/}"
 compiler=$(dirname "$(command -v "$lean")")/leanc
 if [ -x "$compiler" ]; then
-  "$lean" -o "$build/preps.olean" -c "$build/preps.c" preps.lean
+  for mod in core platform preps; do
+    "$lean" -o "$build/$mod.olean" -c "$build/$mod.c" "$mod.lean"
+  done
   "$lean" -c "$build/tests.c" tests.lean
-  "$compiler" -O1 "$build/preps.c" "$build/tests.c" -o "$build/journeys"
+  "$compiler" -O1 "$build/core.c" "$build/platform.c" "$build/preps.c" "$build/tests.c" -o "$build/journeys"
   "$build/journeys"
 else
-  "$lean" -o "$build/preps.olean" preps.lean
+  for mod in core platform preps; do
+    "$lean" -o "$build/$mod.olean" "$mod.lean"
+  done
   "$lean" --run tests.lean
 fi
